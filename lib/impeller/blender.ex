@@ -1,0 +1,219 @@
+defmodule Impeller.Blender do
+  @moduledoc """
+  Locates local Blender executables, queries Blender versions, and installs the
+  *Impeller Live Bridge* GUI addon.
+
+  ## Executable Resolution Order
+
+  `find_executable/1` checks, in order:
+  1. Explicit `blender_bin: "/path/to/blender"` option
+  2. `IMPELLER_BLENDER_BIN` environment variable
+  3. `blender` on `PATH`
+  4. Standard OS install paths (`/Applications/Blender.app/Contents/MacOS/blender`,
+     `/usr/bin/blender`, `/usr/local/bin/blender`, `/snap/bin/blender`)
+
+  ## Examples
+
+      {:ok, path} = Impeller.Blender.find_executable()
+      {:ok, version} = Impeller.Blender.version()
+      {:ok, addon_path} = Impeller.Blender.install_addon()
+  """
+
+  alias Impeller.Error
+
+  @default_live_socket "~/.impeller/live.sock"
+
+  @candidate_paths [
+    "/Applications/Blender.app/Contents/MacOS/blender",
+    "/usr/bin/blender",
+    "/usr/local/bin/blender",
+    "/snap/bin/blender"
+  ]
+
+  @doc """
+  Locates a Blender executable using the provided `:blender_bin` option,
+  `IMPELLER_BLENDER_BIN`, `PATH`, or standard OS installation paths.
+  """
+  @spec find_executable(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
+  def find_executable(opts \\ []) do
+    candidates =
+      [
+        Keyword.get(opts, :blender_bin),
+        System.get_env("IMPELLER_BLENDER_BIN"),
+        System.find_executable("blender")
+      ] ++ @candidate_paths
+
+    case Enum.find(candidates, &executable?/1) do
+      nil ->
+        {:error,
+         %Error{
+           kind: :blender_not_found,
+           message:
+             "Blender executable not found; pass blender_bin: path or set IMPELLER_BLENDER_BIN"
+         }}
+
+      path ->
+        {:ok, path}
+    end
+  end
+
+  @doc """
+  Returns the version string reported by `blender --version`.
+  """
+  @spec version(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
+  def version(opts \\ []) do
+    with {:ok, bin} <- find_executable(opts),
+         {output, 0} <- System.cmd(bin, ["--version"], stderr_to_stdout: true) do
+      first_line = output |> String.split("\n", parts: 2) |> hd() |> String.trim()
+      {:ok, first_line}
+    else
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      {output, code} ->
+        {:error,
+         %Error{
+           kind: :startup_failed,
+           message: "blender --version exited with status #{code}: #{String.trim(output)}"
+         }}
+    end
+  end
+
+  @doc """
+  Returns the absolute path to Impeller's compiled `priv/` directory.
+  """
+  @spec priv_dir() :: String.t()
+  def priv_dir do
+    :impeller
+    |> :code.priv_dir()
+    |> List.to_string()
+  end
+
+  @doc """
+  Returns the path to the headless worker Python bootstrap script.
+  """
+  @spec headless_worker_script() :: String.t()
+  def headless_worker_script do
+    Path.join([priv_dir(), "python", "headless_worker.py"])
+  end
+
+  @doc """
+  Returns the path to the live server runner Python bootstrap script.
+  """
+  @spec live_server_script() :: String.t()
+  def live_server_script do
+    Path.join([priv_dir(), "python", "live_server_runner.py"])
+  end
+
+  @doc """
+  Returns the source path to the installable Blender GUI addon script.
+  """
+  @spec addon_source_path() :: String.t()
+  def addon_source_path do
+    Path.join([priv_dir(), "python", "blender_addon", "impeller_live.py"])
+  end
+
+  @doc """
+  Returns the default Unix domain socket path for live GUI sessions.
+  """
+  @spec default_live_socket() :: String.t()
+  def default_live_socket do
+    Path.expand(@default_live_socket)
+  end
+
+  @doc """
+  Installs `impeller_live.py` into Blender's user addons directory with
+  `DEFAULT_PRIV_DIR` pre-configured for this Impeller build.
+
+  Options:
+  - `:addons_dir` — explicit destination directory (auto-detected from Blender if omitted)
+  - `:blender_bin` — explicit Blender executable path used to detect the user addons path
+  """
+  @spec install_addon(keyword()) :: {:ok, String.t()} | {:error, Error.t() | term()}
+  def install_addon(opts \\ []) do
+    with {:ok, addons_dir} <- resolve_addons_dir(opts),
+         :ok <- File.mkdir_p(addons_dir),
+         {:ok, source} <- File.read(addon_source_path()) do
+      configured = configure_addon_priv_dir(source, priv_dir())
+      dest = Path.join(addons_dir, "impeller_live.py")
+
+      case File.write(dest, configured) do
+        :ok -> {:ok, dest}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  @doc """
+  Detects Blender's user `scripts/addons` directory by asking Blender directly.
+  """
+  @spec user_addons_dir(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
+  def user_addons_dir(opts \\ []) do
+    with {:ok, bin} <- find_executable(opts),
+         {output, 0} <-
+           System.cmd(
+             bin,
+             [
+               "--background",
+               "--factory-startup",
+               "--python-expr",
+               "import bpy; print('IMPELLER_ADDONS_DIR=' + bpy.utils.user_resource('SCRIPTS', path='addons', create=True))"
+             ],
+             stderr_to_stdout: true
+           ) do
+      extract_addons_dir(output)
+    else
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      {output, code} ->
+        {:error,
+         %Error{
+           kind: :startup_failed,
+           message: "failed to query Blender user addons directory (exit #{code}): #{output}"
+         }}
+    end
+  end
+
+  defp resolve_addons_dir(opts) do
+    case Keyword.get(opts, :addons_dir) do
+      nil -> user_addons_dir(opts)
+      dir when is_binary(dir) -> {:ok, Path.expand(dir)}
+    end
+  end
+
+  defp extract_addons_dir(output) do
+    output
+    |> String.split("\n")
+    |> Enum.find_value(fn line ->
+      case line do
+        "IMPELLER_ADDONS_DIR=" <> path -> {:ok, String.trim(path)}
+        _ -> nil
+      end
+    end)
+    |> normalize_addons_lookup(output)
+  end
+
+  defp normalize_addons_lookup({:ok, path}, _output), do: {:ok, path}
+
+  defp normalize_addons_lookup(nil, output) do
+    {:error,
+     %Error{
+       kind: :startup_failed,
+       message: "could not parse Blender user addons directory from output: #{output}"
+     }}
+  end
+
+  defp configure_addon_priv_dir(source, priv_path) do
+    escaped = String.replace(priv_path, "\\", "\\\\")
+
+    String.replace(
+      source,
+      ~s|DEFAULT_PRIV_DIR = os.environ.get("IMPELLER_PRIV_DIR", "")|,
+      ~s|DEFAULT_PRIV_DIR = os.environ.get("IMPELLER_PRIV_DIR", "#{escaped}")|
+    )
+  end
+
+  defp executable?(nil), do: false
+  defp executable?(path) when is_binary(path), do: File.regular?(path) and not File.dir?(path)
+end

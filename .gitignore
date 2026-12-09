@@ -1,0 +1,12 @@
+/_build/
+/deps/
+/doc/
+/priv/_impeller_bridge*.so
+/priv/_impeller_bridge*.pyd
+/priv/*.tmp
+/erl_crash.dump
+/.elixir_ls/
+*.beam
+*.tar
+__pycache__/
+*.pyc
