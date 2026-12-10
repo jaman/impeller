@@ -43,7 +43,7 @@ defmodule Impeller.Blender do
   """
   @spec find_executable(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
   def find_executable(opts \\ []) do
-    candidates = executable_candidates(opts)
+    candidates = executable_candidates(opts) ++ extra_os_candidates(:os.type())
 
     case Enum.find(candidates, &executable?/1) do
       nil ->
@@ -190,12 +190,25 @@ defmodule Impeller.Blender do
   def default_live_endpoint(_os_type), do: {:unix, default_live_socket()}
 
   @doc """
+  Returns the expected path to the compiled `_impeller_bridge` native extension
+  for the current OS (`_impeller_bridge.pyd` on Windows, `_impeller_bridge.abi3.so`
+  on macOS and Linux).
+  """
+  @spec bridge_binary_path(os_type()) :: String.t()
+  def bridge_binary_path(os_type \\ :os.type())
+
+  def bridge_binary_path({:win32, :nt}), do: Path.join(priv_dir(), "_impeller_bridge.pyd")
+  def bridge_binary_path(_os_type), do: Path.join(priv_dir(), "_impeller_bridge.abi3.so")
+
+  @doc """
   Installs `impeller_live.py` into Blender's user addons directory with
   `DEFAULT_PRIV_DIR` pre-configured for this Impeller build.
 
   Options:
   - `:addons_dir` — explicit destination directory (auto-detected from Blender if omitted)
   - `:blender_bin` — explicit Blender executable path used to detect the user addons path
+  - `:enable` — when `true`, also enables `impeller_live` in Blender user preferences
+    and saves userprefs (default `false`)
   """
   @spec install_addon(keyword()) :: {:ok, String.t()} | {:error, Error.t() | term()}
   def install_addon(opts \\ []) do
@@ -205,12 +218,45 @@ defmodule Impeller.Blender do
       configured = configure_addon_priv_dir(source, priv_dir())
       dest = Path.join(addons_dir, "impeller_live.py")
 
-      case File.write(dest, configured) do
-        :ok -> {:ok, dest}
-        {:error, reason} -> {:error, reason}
+      with :ok <- File.write(dest, configured),
+           :ok <- maybe_enable_addon(Keyword.get(opts, :enable, false), opts) do
+        {:ok, dest}
       end
     end
   end
+
+  @doc """
+  Enables the `impeller_live` addon in Blender's user preferences and saves userprefs.
+  """
+  @spec enable_addon(keyword()) :: :ok | {:error, Error.t()}
+  def enable_addon(opts \\ []) do
+    with {:ok, bin} <- find_executable(opts),
+         {_output, 0} <-
+           System.cmd(
+             bin,
+             [
+               "--background",
+               "--python-expr",
+               "import bpy; bpy.ops.preferences.addon_enable(module='impeller_live'); bpy.ops.wm.save_userpref()"
+             ],
+             stderr_to_stdout: true
+           ) do
+      :ok
+    else
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      {output, code} ->
+        {:error,
+         %Error{
+           kind: :startup_failed,
+           message: "failed to enable impeller_live addon in Blender (exit #{code}): #{output}"
+         }}
+    end
+  end
+
+  defp maybe_enable_addon(true, opts), do: enable_addon(opts)
+  defp maybe_enable_addon(_false, _opts), do: :ok
 
   @doc """
   Detects Blender's user `scripts/addons` directory by asking Blender directly.
@@ -281,6 +327,32 @@ defmodule Impeller.Blender do
       ~s|DEFAULT_PRIV_DIR = os.environ.get("IMPELLER_PRIV_DIR", "#{escaped}")|
     )
   end
+
+  defp extra_os_candidates({:win32, :nt}) do
+    other_drives =
+      ?D..?Z
+      |> Enum.map(&"#{<<&1>>}:/Program Files/Blender Foundation")
+      |> Enum.filter(&File.dir?/1)
+      |> Enum.flat_map(&Path.wildcard(&1 <> "/Blender */blender.exe"))
+
+    user_local =
+      Path.wildcard(
+        Path.expand("~/AppData/Local/Programs/Blender Foundation/Blender */blender.exe")
+      )
+
+    steam =
+      ["C:/Program Files (x86)/Steam/steamapps/common/Blender/blender.exe"] ++
+        Enum.map(?C..?Z, &"#{<<&1>>}:/SteamLibrary/steamapps/common/Blender/blender.exe")
+
+    package_managers = [
+      Path.expand("~/scoop/apps/blender/current/blender.exe"),
+      "C:/ProgramData/chocolatey/bin/blender.exe"
+    ]
+
+    ((other_drives ++ user_local) |> Enum.sort(:desc)) ++ steam ++ package_managers
+  end
+
+  defp extra_os_candidates(_os_type), do: []
 
   defp executable?(nil), do: false
   defp executable?(path) when is_binary(path), do: File.regular?(path) and not File.dir?(path)

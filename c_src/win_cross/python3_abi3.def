@@ -1,0 +1,84 @@
+LIBRARY python3.dll
+EXPORTS
+PyBool_FromLong
+PyBool_Type DATA
+PyBuffer_Release
+PyBytes_AsStringAndSize
+PyBytes_FromStringAndSize
+PyDict_GetItemString
+PyDict_New
+PyDict_Next
+PyDict_SetItem
+PyDict_SetItemString
+PyDict_Size
+PyErr_Clear
+PyErr_Fetch
+PyErr_Format
+PyErr_NoMemory
+PyErr_NormalizeException
+PyErr_Occurred
+PyErr_SetFromErrno
+PyErr_SetFromErrnoWithFilename
+PyErr_SetString
+PyEval_RestoreThread
+PyEval_SaveThread
+PyExc_ConnectionRefusedError DATA
+PyExc_NotImplementedError DATA
+PyExc_OSError DATA
+PyExc_RuntimeError DATA
+PyExc_ValueError DATA
+PyFloat_AsDouble
+PyFloat_FromDouble
+PyFloat_Type DATA
+PyFrozenSet_Type DATA
+PyImport_ImportModule
+PyIter_Next
+PyList_AsTuple
+PyList_GetItem
+PyList_New
+PyList_SetItem
+PyList_Size
+PyLong_AsDouble
+PyLong_AsLongLongAndOverflow
+PyLong_FromLong
+PyLong_FromLongLong
+PyLong_FromSsize_t
+PyLong_FromUnsignedLongLong
+PyModule_Create2
+PyObject_Call
+PyObject_DelItem
+PyObject_Dir
+PyObject_GetAttrString
+PyObject_GetBuffer
+PyObject_GetItem
+PyObject_GetIter
+PyObject_Repr
+PyObject_SetAttrString
+PyObject_SetItem
+PyObject_Size
+PyObject_Str
+PyObject_Type
+PySequence_Check
+PySequence_GetItem
+PySequence_List
+PySequence_Size
+PySet_New
+PySet_Size
+PySet_Type DATA
+PyTuple_GetItem
+PyTuple_New
+PyTuple_Pack
+PyTuple_SetItem
+PyTuple_Size
+PyType_GetFlags
+PyType_IsSubtype
+PyUnicode_AsUTF8AndSize
+PyUnicode_FromString
+PyUnicode_FromStringAndSize
+PyUnicode_Join
+Py_GetVersion
+_PyArg_ParseTuple_SizeT
+_Py_Dealloc
+_Py_FalseStruct DATA
+_Py_NoneStruct DATA
+_Py_TrueStruct DATA

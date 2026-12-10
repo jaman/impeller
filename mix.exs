@@ -1,7 +1,7 @@
 defmodule Impeller.MixProject do
   use Mix.Project
 
-  @version "0.2.0"
+  @version "0.2.1"
   @description "Direct Blender automation and interactive control from Elixir via the Python C API."
   @source_url "https://github.com/jaman/impeller"
 
