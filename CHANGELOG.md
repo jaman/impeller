@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0]
+
+### Added
+
+- Native Windows support (`Makefile.win` targeting MSVC `cl`/`nmake` -> `priv/_impeller_bridge.pyd`, Win32 Winsock2/`WSAPoll`/threads/`GetFinalPathNameByHandleA` sandbox path resolution in `c_src/impeller_bridge.c`, and automatic Python `Python.h` + `python3.lib` detection in `mix.exs`).
+- Loopback TCP transport (`127.0.0.1`) for headless sessions (`run_headless_tcp` / `headless_worker.py --host --port`) and default live GUI sessions on Windows (`127.0.0.1:41337`).
+- Windows `blender.exe` discovery (`C:/Program Files/Blender Foundation/Blender */blender.exe`), isolated `TEMP`/`TMP`/`TMPDIR` workspace env vars, and `taskkill /F /T /PID` hard process termination.
+
 ## 0.1.0 (2026-12-10)
 
 ### Added

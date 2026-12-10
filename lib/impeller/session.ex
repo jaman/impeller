@@ -5,10 +5,12 @@ defmodule Impeller.Session do
   ## Modes
 
   - `:headless` (default) — spawns a `blender --background` child process via a
-    `Port` over a per-session `0600` Unix domain socket. If the BEAM exits, the
+    `Port` over a per-session `0600` Unix domain socket on macOS/Linux, or an
+    ephemeral `127.0.0.1` loopback TCP socket on Windows. If the BEAM exits, the
     worker detects `stdin` EOF and terminates cleanly with no orphan Blender processes.
   - `:live` — connects to a running Blender GUI with the *Impeller Live Bridge*
-    addon enabled (Unix domain socket `~/.impeller/live.sock` or TCP loopback).
+    addon enabled (Unix domain socket `~/.impeller/live.sock` on macOS/Linux, or
+    TCP loopback `127.0.0.1:41337` on Windows and optionally on any OS).
     Connection failures return `{:error, %Impeller.Error{kind: :disconnected}}`
     without crashing the calling process.
 
@@ -123,6 +125,53 @@ defmodule Impeller.Session do
       pid ->
         GenServer.cast(pid, :force_kill)
         :ok
+    end
+  end
+
+  @doc false
+  @spec headless_transport(Blender.os_type()) :: :unix | :tcp
+  def headless_transport(os_type \\ :os.type())
+  def headless_transport({:win32, :nt}), do: :tcp
+  def headless_transport(_os_type), do: :unix
+
+  @doc false
+  @spec build_headless_args({:unix, String.t()} | {:tcp, String.t(), pos_integer()}, keyword()) ::
+          [String.t()]
+  def build_headless_args(endpoint, opts \\ []) do
+    factory_args =
+      if Keyword.get(opts, :factory_startup, true), do: ["--factory-startup"], else: []
+
+    autoexec_args =
+      if Keyword.get(opts, :disable_autoexec, true), do: ["--disable-autoexec"], else: []
+
+    extra_args = Keyword.get(opts, :blender_args, [])
+
+    worker_args =
+      ["--priv", Blender.priv_dir()] ++
+        endpoint_worker_args(endpoint) ++
+        build_sandbox_worker_args(opts)
+
+    ["--background"] ++
+      factory_args ++
+      autoexec_args ++
+      extra_args ++
+      ["--python", Blender.headless_worker_script(), "--"] ++
+      worker_args
+  end
+
+  @doc false
+  @spec resolve_live_endpoint(keyword(), Blender.os_type()) ::
+          {:unix, String.t()} | {:tcp, String.t(), pos_integer()}
+  def resolve_live_endpoint(opts, os_type \\ :os.type()) do
+    case Keyword.get(opts, :port) do
+      port when is_integer(port) and port > 0 ->
+        {:tcp, Keyword.get(opts, :host, "127.0.0.1"), port}
+
+      nil ->
+        case Keyword.get(opts, :socket) do
+          path when is_binary(path) -> {:unix, Path.expand(path)}
+          nil -> Blender.default_live_endpoint(os_type)
+        end
     end
   end
 
@@ -305,10 +354,27 @@ defmodule Impeller.Session do
   defp start_transport(:headless, opts) do
     timeout = Keyword.get(opts, :startup_timeout, @default_startup_timeout)
 
-    with {:ok, blender_bin} <- Blender.find_executable(opts),
-         {:ok, socket_path} <- allocate_socket_path(),
+    with {:ok, blender_bin} <- Blender.find_executable(opts) do
+      start_headless_transport(headless_transport(), blender_bin, opts, timeout)
+    end
+  end
+
+  defp start_transport(:live, opts) do
+    timeout = Keyword.get(opts, :startup_timeout, @default_startup_timeout)
+
+    case resolve_live_endpoint(opts) do
+      {:tcp, host, port} ->
+        connect_tcp(String.to_charlist(host), port, timeout)
+
+      {:unix, path} ->
+        connect_unix(path, timeout)
+    end
+  end
+
+  defp start_headless_transport(:unix, blender_bin, opts, timeout) do
+    with {:ok, socket_path} <- allocate_socket_path(),
          {:ok, listen_sock} <- listen_unix(socket_path) do
-      port = spawn_headless_blender(blender_bin, socket_path, opts)
+      port = spawn_headless_blender(blender_bin, {:unix, socket_path}, opts)
       os_pid = extract_os_pid(port)
       deadline = System.monotonic_time(:millisecond) + timeout
 
@@ -328,17 +394,24 @@ defmodule Impeller.Session do
     end
   end
 
-  defp start_transport(:live, opts) do
-    timeout = Keyword.get(opts, :startup_timeout, @default_startup_timeout)
+  defp start_headless_transport(:tcp, blender_bin, opts, timeout) do
+    with {:ok, listen_sock, tcp_port} <- listen_tcp_loopback() do
+      port = spawn_headless_blender(blender_bin, {:tcp, "127.0.0.1", tcp_port}, opts)
+      os_pid = extract_os_pid(port)
+      deadline = System.monotonic_time(:millisecond) + timeout
 
-    case Keyword.get(opts, :port) do
-      port when is_integer(port) and port > 0 ->
-        host = Keyword.get(opts, :host, "127.0.0.1") |> String.to_charlist()
-        connect_tcp(host, port, timeout)
+      case accept_with_port_watch(listen_sock, port, deadline, []) do
+        {:ok, client_sock} ->
+          :gen_tcp.close(listen_sock)
+          :ok = :inet.setopts(client_sock, active: true)
+          {:ok, %{socket: client_sock, socket_path: nil, port: port, os_pid: os_pid}}
 
-      nil ->
-        path = Keyword.get(opts, :socket, Blender.default_live_socket()) |> Path.expand()
-        connect_unix(path, timeout)
+        {:error, %Error{} = error} ->
+          :gen_tcp.close(listen_sock)
+          kill_os_process(os_pid)
+          close_port_safely(port)
+          {:error, error}
+      end
     end
   end
 
@@ -404,8 +477,53 @@ defmodule Impeller.Session do
     end
   end
 
-  defp spawn_headless_blender(blender_bin, socket_path, opts) do
-    args = build_headless_args(socket_path, opts)
+  defp listen_tcp_loopback do
+    with {:ok, listen_sock} <- open_tcp_listener(),
+         {:ok, tcp_port} <- resolve_tcp_port(listen_sock) do
+      {:ok, listen_sock, tcp_port}
+    end
+  end
+
+  defp open_tcp_listener do
+    opts = [
+      :binary,
+      {:ip, {127, 0, 0, 1}},
+      {:packet, 4},
+      {:active, false},
+      {:reuseaddr, true}
+    ]
+
+    case :gen_tcp.listen(0, opts) do
+      {:ok, listen_sock} ->
+        {:ok, listen_sock}
+
+      {:error, reason} ->
+        {:error,
+         %Error{
+           kind: :startup_failed,
+           message: "failed to bind loopback TCP socket: #{inspect(reason)}"
+         }}
+    end
+  end
+
+  defp resolve_tcp_port(listen_sock) do
+    case :inet.port(listen_sock) do
+      {:ok, tcp_port} ->
+        {:ok, tcp_port}
+
+      {:error, reason} ->
+        :gen_tcp.close(listen_sock)
+
+        {:error,
+         %Error{
+           kind: :startup_failed,
+           message: "failed to inspect loopback TCP port: #{inspect(reason)}"
+         }}
+    end
+  end
+
+  defp spawn_headless_blender(blender_bin, endpoint, opts) do
+    args = build_headless_args(endpoint, opts)
     env = build_headless_env(opts)
 
     port_opts = [
@@ -419,29 +537,10 @@ defmodule Impeller.Session do
     Port.open({:spawn_executable, blender_bin}, port_opts)
   end
 
-  defp build_headless_args(socket_path, opts) do
-    factory_args =
-      if Keyword.get(opts, :factory_startup, true), do: ["--factory-startup"], else: []
+  defp endpoint_worker_args({:unix, socket_path}), do: ["--socket", socket_path]
 
-    autoexec_args =
-      if Keyword.get(opts, :disable_autoexec, true), do: ["--disable-autoexec"], else: []
-
-    extra_args = Keyword.get(opts, :blender_args, [])
-
-    worker_args =
-      [
-        "--priv",
-        Blender.priv_dir(),
-        "--socket",
-        socket_path
-      ] ++ build_sandbox_worker_args(opts)
-
-    ["--background"] ++
-      factory_args ++
-      autoexec_args ++
-      extra_args ++
-      ["--python", Blender.headless_worker_script(), "--"] ++
-      worker_args
+  defp endpoint_worker_args({:tcp, host, tcp_port}) do
+    ["--host", host, "--port", Integer.to_string(tcp_port)]
   end
 
   defp build_sandbox_worker_args(opts) do
@@ -469,7 +568,7 @@ defmodule Impeller.Session do
         dir when is_binary(dir) ->
           tmp_dir = Path.join(Path.expand(dir), ".tmp")
           File.mkdir_p!(tmp_dir)
-          [{"TMPDIR", tmp_dir}]
+          workspace_tmp_env(tmp_dir, :os.type())
 
         _ ->
           []
@@ -482,6 +581,12 @@ defmodule Impeller.Session do
       {String.to_charlist(to_string(k)), String.to_charlist(to_string(v))}
     end)
   end
+
+  defp workspace_tmp_env(tmp_dir, {:win32, :nt}) do
+    [{"TMPDIR", tmp_dir}, {"TEMP", tmp_dir}, {"TMP", tmp_dir}]
+  end
+
+  defp workspace_tmp_env(tmp_dir, _os_type), do: [{"TMPDIR", tmp_dir}]
 
   defp accept_with_port_watch(listen_sock, port, deadline, output_acc) do
     remaining = deadline - System.monotonic_time(:millisecond)
@@ -544,6 +649,18 @@ defmodule Impeller.Session do
   defp kill_os_process(nil), do: :ok
 
   defp kill_os_process(os_pid) when is_integer(os_pid) do
+    kill_os_process(os_pid, :os.type())
+  end
+
+  defp kill_os_process(os_pid, {:win32, :nt}) do
+    System.cmd("taskkill", ["/F", "/T", "/PID", Integer.to_string(os_pid)],
+      stderr_to_stdout: true
+    )
+
+    :ok
+  end
+
+  defp kill_os_process(os_pid, _os_type) do
     System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
     :ok
   end

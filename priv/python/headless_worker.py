@@ -14,12 +14,19 @@ def parse_args():
         argv = []
     parser = argparse.ArgumentParser(description="Impeller headless Blender worker")
     parser.add_argument("--priv", required=True, help="Path to Impeller priv directory")
-    parser.add_argument("--socket", required=True, help="Unix domain socket path")
+    parser.add_argument("--socket", default=None, help="Unix domain socket path")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback TCP host (used with --port)")
+    parser.add_argument("--port", type=int, default=None, help="Loopback TCP port")
     parser.add_argument("--no-watch-stdin", action="store_true", help="Disable stdin EOF shutdown watcher")
     parser.add_argument("--sandbox", action="store_true", help="Enable immutable C-level sandbox policy")
     parser.add_argument("--workspace-dir", default=None, help="Jailed workspace directory for sandbox path checks")
     parser.add_argument("--allow-module", action="append", default=None, help="Allowed Python module in sandbox mode")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.socket is None and args.port is None:
+        parser.error("either --socket or --port is required")
+    if args.socket is not None and args.port is not None:
+        parser.error("pass either --socket or --port, not both")
+    return args
 
 
 def main():
@@ -41,7 +48,10 @@ def main():
     bpy.app.handlers.load_post.append(_on_load_post)
 
     try:
-        _impeller_bridge.run_headless(args.socket, not args.no_watch_stdin)
+        if args.port is not None:
+            _impeller_bridge.run_headless_tcp(args.host, args.port, not args.no_watch_stdin)
+        else:
+            _impeller_bridge.run_headless(args.socket, not args.no_watch_stdin)
     finally:
         if _on_load_post in bpy.app.handlers.load_post:
             bpy.app.handlers.load_post.remove(_on_load_post)

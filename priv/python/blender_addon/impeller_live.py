@@ -17,6 +17,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 
 DEFAULT_PRIV_DIR = os.environ.get("IMPELLER_PRIV_DIR", "")
 DEFAULT_SOCKET_PATH = os.path.expanduser("~/.impeller/live.sock")
+DEFAULT_TRANSPORT = "TCP" if sys.platform == "win32" else "UNIX"
 
 _bridge_module = None
 _timer_registered = False
@@ -82,7 +83,7 @@ def start_bridge_server(context=None):
     if bridge.status().get("running", False):
         return
 
-    transport = prefs.transport if prefs else "UNIX"
+    transport = prefs.transport if prefs else DEFAULT_TRANSPORT
     if transport == "UNIX":
         socket_path = os.path.expanduser(prefs.socket_path if prefs else DEFAULT_SOCKET_PATH)
         parent = os.path.dirname(socket_path)
@@ -112,17 +113,17 @@ class ImpellerPreferences(bpy.types.AddonPreferences):
 
     priv_dir: StringProperty(
         name="Impeller priv Directory",
-        description="Directory containing _impeller_bridge.abi3.so",
+        description="Directory containing _impeller_bridge.abi3.so (or _impeller_bridge.pyd on Windows)",
         default=DEFAULT_PRIV_DIR,
         subtype="DIR_PATH",
     )
     transport: EnumProperty(
         name="Transport",
         items=[
-            ("UNIX", "Unix Socket", "Local Unix domain socket"),
+            ("UNIX", "Unix Socket", "Local Unix domain socket (macOS/Linux)"),
             ("TCP", "TCP", "Local TCP loopback socket"),
         ],
-        default="UNIX",
+        default=DEFAULT_TRANSPORT,
     )
     socket_path: StringProperty(
         name="Unix Socket Path",

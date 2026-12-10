@@ -8,9 +8,10 @@ defmodule Impeller.Blender do
   `find_executable/1` checks, in order:
   1. Explicit `blender_bin: "/path/to/blender"` option
   2. `IMPELLER_BLENDER_BIN` environment variable
-  3. `blender` on `PATH`
+  3. `blender` on `PATH` (and `blender.exe` on Windows)
   4. Standard OS install paths (`/Applications/Blender.app/Contents/MacOS/blender`,
-     `/usr/bin/blender`, `/usr/local/bin/blender`, `/snap/bin/blender`)
+     `/usr/bin/blender`, `/usr/local/bin/blender`, `/snap/bin/blender` on macOS/Linux;
+     `C:/Program Files/Blender Foundation/Blender */blender.exe` on Windows)
 
   ## Examples
 
@@ -21,7 +22,11 @@ defmodule Impeller.Blender do
 
   alias Impeller.Error
 
+  @type os_type :: {:unix | :win32, atom()}
+
   @default_live_socket "~/.impeller/live.sock"
+  @default_live_tcp_host "127.0.0.1"
+  @default_live_tcp_port 41_337
 
   @candidate_paths [
     "/Applications/Blender.app/Contents/MacOS/blender",
@@ -30,18 +35,15 @@ defmodule Impeller.Blender do
     "/snap/bin/blender"
   ]
 
+  @windows_blender_glob "C:/Program Files/Blender Foundation/Blender */blender.exe"
+
   @doc """
   Locates a Blender executable using the provided `:blender_bin` option,
   `IMPELLER_BLENDER_BIN`, `PATH`, or standard OS installation paths.
   """
   @spec find_executable(keyword()) :: {:ok, String.t()} | {:error, Error.t()}
   def find_executable(opts \\ []) do
-    candidates =
-      [
-        Keyword.get(opts, :blender_bin),
-        System.get_env("IMPELLER_BLENDER_BIN"),
-        System.find_executable("blender")
-      ] ++ @candidate_paths
+    candidates = executable_candidates(opts)
 
     case Enum.find(candidates, &executable?/1) do
       nil ->
@@ -56,6 +58,48 @@ defmodule Impeller.Blender do
         {:ok, path}
     end
   end
+
+  @doc """
+  Returns the ordered list of candidate Blender executable paths for the given OS type.
+  """
+  @spec executable_candidates(keyword(), os_type(), (String.t() -> [String.t()])) ::
+          [String.t() | nil]
+  def executable_candidates(
+        opts \\ [],
+        os_type \\ :os.type(),
+        wildcard_fun \\ &Path.wildcard/1
+      )
+
+  def executable_candidates(opts, {:win32, :nt}, wildcard_fun) do
+    [
+      Keyword.get(opts, :blender_bin),
+      System.get_env("IMPELLER_BLENDER_BIN"),
+      System.find_executable("blender"),
+      System.find_executable("blender.exe")
+    ] ++ candidate_paths({:win32, :nt}, wildcard_fun)
+  end
+
+  def executable_candidates(opts, os_type, wildcard_fun) do
+    [
+      Keyword.get(opts, :blender_bin),
+      System.get_env("IMPELLER_BLENDER_BIN"),
+      System.find_executable("blender")
+    ] ++ candidate_paths(os_type, wildcard_fun)
+  end
+
+  @doc """
+  Returns standard OS installation paths for Blender for the given OS type.
+  """
+  @spec candidate_paths(os_type(), (String.t() -> [String.t()])) :: [String.t()]
+  def candidate_paths(os_type \\ :os.type(), wildcard_fun \\ &Path.wildcard/1)
+
+  def candidate_paths({:win32, :nt}, wildcard_fun) do
+    @windows_blender_glob
+    |> wildcard_fun.()
+    |> Enum.sort(:desc)
+  end
+
+  def candidate_paths(_os_type, _wildcard_fun), do: @candidate_paths
 
   @doc """
   Returns the version string reported by `blender --version`.
@@ -114,12 +158,36 @@ defmodule Impeller.Blender do
   end
 
   @doc """
-  Returns the default Unix domain socket path for live GUI sessions.
+  Returns the default Unix domain socket path for live GUI sessions on macOS and Linux.
+
+  On Windows, live GUI sessions use loopback TCP instead (`default_live_tcp/0` or
+  `Impeller.connect_live(host: "127.0.0.1", port: 41337)`).
   """
   @spec default_live_socket() :: String.t()
   def default_live_socket do
     Path.expand(@default_live_socket)
   end
+
+  @doc """
+  Returns the default `{host, port}` loopback TCP target for live GUI sessions.
+  """
+  @spec default_live_tcp() :: {String.t(), pos_integer()}
+  def default_live_tcp do
+    {@default_live_tcp_host, @default_live_tcp_port}
+  end
+
+  @doc """
+  Returns the default live GUI transport endpoint for the given OS type:
+  `{:unix, path}` on macOS/Linux and `{:tcp, host, port}` on Windows.
+  """
+  @spec default_live_endpoint(os_type()) ::
+          {:unix, String.t()} | {:tcp, String.t(), pos_integer()}
+  def default_live_endpoint(os_type \\ :os.type())
+
+  def default_live_endpoint({:win32, :nt}),
+    do: {:tcp, @default_live_tcp_host, @default_live_tcp_port}
+
+  def default_live_endpoint(_os_type), do: {:unix, default_live_socket()}
 
   @doc """
   Installs `impeller_live.py` into Blender's user addons directory with

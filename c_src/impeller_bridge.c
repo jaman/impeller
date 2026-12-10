@@ -1,29 +1,139 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <ctype.h>
+#include <process.h>
+#endif
+
 #include <ei.h>
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
+#endif
+
+#ifdef _WIN32
+typedef SOCKET impeller_sock_t;
+#define IMPELLER_INVALID_SOCK INVALID_SOCKET
+#define impeller_sock_valid(s) ((s) != INVALID_SOCKET)
+#define impeller_close_sock(s) closesocket(s)
+#define impeller_shutdown_sock(s) shutdown((s), SD_BOTH)
+#define impeller_sleep_ms(ms) Sleep((DWORD)(ms))
+
+typedef volatile LONG impeller_atomic_int;
+static inline int impeller_atomic_load(impeller_atomic_int *v) {
+    return (int)InterlockedCompareExchange(v, 0, 0);
+}
+static inline void impeller_atomic_store(impeller_atomic_int *v, int val) {
+    InterlockedExchange(v, (LONG)val);
+}
+
+typedef CRITICAL_SECTION impeller_mutex_t;
+typedef HANDLE impeller_thread_t;
+#define IMPELLER_THREAD_RET unsigned __stdcall
+#define IMPELLER_THREAD_RETURN return 0
+#define impeller_mutex_lock(m) EnterCriticalSection(m)
+#define impeller_mutex_unlock(m) LeaveCriticalSection(m)
+
+static int impeller_thread_create(impeller_thread_t *t, unsigned (__stdcall *fn)(void *), void *arg) {
+    uintptr_t h = _beginthreadex(NULL, 0, fn, arg, 0, NULL);
+    if (h == 0) {
+        return -1;
+    }
+    *t = (HANDLE)h;
+    return 0;
+}
+
+static void impeller_thread_join(impeller_thread_t t) {
+    if (t != NULL) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+}
+
+static void impeller_thread_detach(impeller_thread_t t) {
+    if (t != NULL) {
+        CloseHandle(t);
+    }
+}
+
+static int impeller_ensure_winsock(void) {
+    static int wsa_ready = 0;
+    if (!wsa_ready) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            return -1;
+        }
+        wsa_ready = 1;
+    }
+    return 0;
+}
+
+static inline void impeller_ignore_sigpipe(void) {}
+#else
+typedef int impeller_sock_t;
+#define IMPELLER_INVALID_SOCK (-1)
+#define impeller_sock_valid(s) ((s) >= 0)
+#define impeller_close_sock(s) close(s)
+#define impeller_shutdown_sock(s) shutdown((s), SHUT_RDWR)
+#define impeller_sleep_ms(ms) usleep((unsigned int)(ms) * 1000U)
+
+typedef atomic_int impeller_atomic_int;
+#define impeller_atomic_load(v) atomic_load(v)
+#define impeller_atomic_store(v, val) atomic_store((v), (val))
+
+typedef pthread_mutex_t impeller_mutex_t;
+typedef pthread_t impeller_thread_t;
+#define IMPELLER_THREAD_RET void *
+#define IMPELLER_THREAD_RETURN return NULL
+#define impeller_mutex_lock(m) pthread_mutex_lock(m)
+#define impeller_mutex_unlock(m) pthread_mutex_unlock(m)
+
+static int impeller_thread_create(impeller_thread_t *t, void *(*fn)(void *), void *arg) {
+    return pthread_create(t, NULL, fn, arg);
+}
+
+static void impeller_thread_join(impeller_thread_t t) {
+    pthread_join(t, NULL);
+}
+
+static void impeller_thread_detach(impeller_thread_t t) {
+    pthread_detach(t);
+}
+
+static inline int impeller_ensure_winsock(void) { return 0; }
+static inline void impeller_ignore_sigpipe(void) { signal(SIGPIPE, SIG_IGN); }
 #endif
 
 #define MAX_FRAME_SIZE (256U * 1024U * 1024U)
@@ -55,7 +165,7 @@ typedef struct {
 } SandboxPolicy;
 
 typedef struct PendingReq {
-    int client_fd;
+    impeller_sock_t client_fd;
     uint64_t client_id;
     int is_disconnect;
     uint8_t *payload;
@@ -86,23 +196,43 @@ static SandboxPolicy g_sandbox = {
 static uint64_t g_current_client_id = 0;
 static uint64_t g_next_client_id = 1;
 
-static pthread_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_write_mu = PTHREAD_MUTEX_INITIALIZER;
+#ifdef _WIN32
+static impeller_mutex_t g_queue_mu;
+static impeller_mutex_t g_write_mu;
+static int g_mutexes_initialized = 0;
+
+static void impeller_mutexes_init(void) {
+    if (!g_mutexes_initialized) {
+        InitializeCriticalSection(&g_queue_mu);
+        InitializeCriticalSection(&g_write_mu);
+        g_mutexes_initialized = 1;
+    }
+}
+#else
+static impeller_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
+static impeller_mutex_t g_write_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline void impeller_mutexes_init(void) {}
+#endif
+
 static PendingReq *g_queue_head = NULL;
 static PendingReq *g_queue_tail = NULL;
-static atomic_int g_has_pending = 0;
+static impeller_atomic_int g_has_pending = 0;
 
-static atomic_int g_server_running = 0;
-static atomic_int g_server_stop = 0;
-static atomic_int g_client_count = 0;
-static pthread_t g_server_thread;
-static int g_listen_fd = -1;
+static impeller_atomic_int g_server_running = 0;
+static impeller_atomic_int g_server_stop = 0;
+static impeller_atomic_int g_client_count = 0;
+#ifdef _WIN32
+static impeller_thread_t g_server_thread = NULL;
+#else
+static impeller_thread_t g_server_thread;
+#endif
+static impeller_sock_t g_listen_fd = IMPELLER_INVALID_SOCK;
 static char g_server_mode[16] = "stopped";
 static char g_server_addr[256] = "";
 static char g_unix_path[256] = "";
 
-static atomic_int g_headless_stop = 0;
-static int g_headless_fd = -1;
+static impeller_atomic_int g_headless_stop = 0;
+static impeller_sock_t g_headless_fd = IMPELLER_INVALID_SOCK;
 
 /* ---------- Handle Table ---------- */
 
@@ -291,6 +421,142 @@ static int sandbox_attr_blocked(const char *attr) {
     return 0;
 }
 
+#ifdef _WIN32
+static int impeller_realpath_win(const char *path, char *resolved, size_t resolved_size) {
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return -1;
+    }
+    HANDLE h = CreateFileA(
+        path,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL
+    );
+    if (h != INVALID_HANDLE_VALUE) {
+        char tmp[PATH_MAX + 8];
+        DWORD len = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof(tmp), FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+        if (len > 0 && len < sizeof(tmp)) {
+            const char *src = tmp;
+            if (strncmp(src, "\\\\?\\UNC\\", 8) == 0) {
+                if (resolved_size < 3) return -1;
+                resolved[0] = '\\';
+                resolved[1] = '\\';
+                strncpy(resolved + 2, src + 8, resolved_size - 3);
+                resolved[resolved_size - 1] = '\0';
+                return 0;
+            }
+            if (strncmp(src, "\\\\?\\", 4) == 0) {
+                src += 4;
+            }
+            if (strlen(src) >= resolved_size) {
+                return -1;
+            }
+            strncpy(resolved, src, resolved_size - 1);
+            resolved[resolved_size - 1] = '\0';
+            return 0;
+        }
+    }
+    if (_fullpath(resolved, path, resolved_size) == NULL) {
+        return -1;
+    }
+    return 0;
+}
+
+static int path_within_dir(const char *resolved, const char *root) {
+    size_t rlen = strlen(root);
+    while (rlen > 1 && (root[rlen - 1] == '\\' || root[rlen - 1] == '/')) {
+        if (rlen == 3 && root[1] == ':') break;
+        rlen--;
+    }
+    if (_strnicmp(resolved, root, rlen) != 0) {
+        return 0;
+    }
+    return resolved[rlen] == '\0' || resolved[rlen] == '\\' || resolved[rlen] == '/';
+}
+
+static int sandbox_validate_path(const char *input_path, char *err_buf, size_t err_len) {
+    if (!g_sandbox.enabled || g_sandbox.workspace_dir[0] == '\0') {
+        return 0;
+    }
+    if (!input_path || input_path[0] == '\0') {
+        snprintf(err_buf, err_len, "empty path denied in sandbox");
+        return -1;
+    }
+
+    int is_abs = (input_path[0] == '/' || input_path[0] == '\\' ||
+                  (isalpha((unsigned char)input_path[0]) && input_path[1] == ':'));
+    char candidate[PATH_MAX];
+    if (is_abs) {
+        if (strlen(input_path) >= sizeof(candidate)) {
+            snprintf(err_buf, err_len, "path too long");
+            return -1;
+        }
+        strncpy(candidate, input_path, sizeof(candidate) - 1);
+        candidate[sizeof(candidate) - 1] = '\0';
+    } else {
+        int n = snprintf(candidate, sizeof(candidate), "%s\\%s", g_sandbox.workspace_dir, input_path);
+        if (n < 0 || (size_t)n >= sizeof(candidate)) {
+            snprintf(err_buf, err_len, "path too long");
+            return -1;
+        }
+    }
+
+    for (size_t i = 0; candidate[i] != '\0'; i++) {
+        if (candidate[i] == '/') {
+            candidate[i] = '\\';
+        }
+    }
+
+    char probe[PATH_MAX];
+    strncpy(probe, candidate, sizeof(probe) - 1);
+    probe[sizeof(probe) - 1] = '\0';
+
+    char resolved[PATH_MAX];
+    const char *tail = NULL;
+    for (;;) {
+        if (impeller_realpath_win(probe, resolved, sizeof(resolved)) == 0) {
+            size_t plen = strlen(probe);
+            tail = candidate + plen;
+            break;
+        }
+        char *slash = strrchr(probe, '\\');
+        if (!slash || slash == probe || (slash == probe + 2 && probe[1] == ':')) {
+            if (_fullpath(resolved, candidate, sizeof(resolved)) == NULL) {
+                snprintf(err_buf, err_len, "cannot canonicalize path");
+                return -1;
+            }
+            tail = candidate;
+            break;
+        }
+        *slash = '\0';
+    }
+
+    if (tail && tail[0] != '\0') {
+        const char *p = tail;
+        while (*p != '\0') {
+            while (*p == '\\' || *p == '/') p++;
+            const char *seg_start = p;
+            while (*p != '\0' && *p != '\\' && *p != '/') p++;
+            size_t seg_len = (size_t)(p - seg_start);
+            if (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.') {
+                snprintf(err_buf, err_len, "path traversal denied outside workspace");
+                return -1;
+            }
+        }
+    }
+
+    if (!path_within_dir(resolved, g_sandbox.workspace_dir)) {
+        snprintf(err_buf, err_len, "path outside workspace jail: %s", input_path);
+        return -1;
+    }
+    return 0;
+}
+#else
 static int path_within_dir(const char *resolved, const char *root) {
     size_t rlen = strlen(root);
     if (strncmp(resolved, root, rlen) != 0) {
@@ -369,6 +635,7 @@ static int sandbox_validate_path(const char *input_path, char *err_buf, size_t e
     }
     return 0;
 }
+#endif
 
 static int sandbox_validate_kwargs(PyObject *kw_dict, char *err_buf, size_t err_len) {
     if (!g_sandbox.enabled || g_sandbox.workspace_dir[0] == '\0' || kw_dict == NULL) {
@@ -2002,10 +2269,22 @@ static int dispatch_request(const uint8_t *payload, uint32_t payload_len, ei_x_b
 
 /* ---------- Framed Socket I/O ---------- */
 
-static int read_exact(int fd, void *dst, size_t len) {
+static int read_exact(impeller_sock_t fd, void *dst, size_t len) {
     uint8_t *p = (uint8_t *)dst;
     size_t got = 0;
     while (got < len) {
+#ifdef _WIN32
+        int chunk = (len - got > (size_t)INT_MAX) ? INT_MAX : (int)(len - got);
+        int n = recv(fd, (char *)(p + got), chunk, 0);
+        if (n == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        got += (size_t)n;
+#else
         ssize_t n = read(fd, p + got, len - got);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -2015,14 +2294,27 @@ static int read_exact(int fd, void *dst, size_t len) {
             return -1;
         }
         got += (size_t)n;
+#endif
     }
     return 0;
 }
 
-static int write_exact(int fd, const void *src, size_t len) {
+static int write_exact(impeller_sock_t fd, const void *src, size_t len) {
     const uint8_t *p = (const uint8_t *)src;
     size_t sent = 0;
     while (sent < len) {
+#ifdef _WIN32
+        int chunk = (len - sent > (size_t)INT_MAX) ? INT_MAX : (int)(len - sent);
+        int n = send(fd, (const char *)(p + sent), chunk, 0);
+        if (n == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        sent += (size_t)n;
+#else
         ssize_t n = write(fd, p + sent, len - sent);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -2032,11 +2324,12 @@ static int write_exact(int fd, const void *src, size_t len) {
             return -1;
         }
         sent += (size_t)n;
+#endif
     }
     return 0;
 }
 
-static int read_frame(int fd, uint8_t **out_buf, uint32_t *out_len) {
+static int read_frame(impeller_sock_t fd, uint8_t **out_buf, uint32_t *out_len) {
     uint32_t net_len = 0;
     if (read_exact(fd, &net_len, sizeof(net_len)) != 0) {
         return -1;
@@ -2058,20 +2351,39 @@ static int read_frame(int fd, uint8_t **out_buf, uint32_t *out_len) {
     return 0;
 }
 
-static int write_frame(int fd, const void *data, uint32_t len) {
+static int write_frame(impeller_sock_t fd, const void *data, uint32_t len) {
     uint32_t net_len = htonl(len);
-    pthread_mutex_lock(&g_write_mu);
+    impeller_mutex_lock(&g_write_mu);
     int rc = write_exact(fd, &net_len, sizeof(net_len));
     if (rc == 0) {
         rc = write_exact(fd, data, len);
     }
-    pthread_mutex_unlock(&g_write_mu);
+    impeller_mutex_unlock(&g_write_mu);
     return rc;
+}
+
+static void set_socket_os_error(const char *op) {
+#ifdef _WIN32
+    PyErr_Format(PyExc_OSError, "%s failed (WSA error %d)", op, WSAGetLastError());
+#else
+    (void)op;
+    PyErr_SetFromErrno(PyExc_OSError);
+#endif
+}
+
+static void set_connect_error(const char *host, int port) {
+#ifdef _WIN32
+    PyErr_Format(PyExc_ConnectionRefusedError, "failed to connect to %s:%d (WSA error %d)", host, port, WSAGetLastError());
+#else
+    (void)host;
+    (void)port;
+    PyErr_SetFromErrno(PyExc_ConnectionRefusedError);
+#endif
 }
 
 /* ---------- Live Server Background I/O Thread ---------- */
 
-static void enqueue_item(int client_fd, uint64_t client_id, int is_disconnect, uint8_t *payload, uint32_t payload_len) {
+static void enqueue_item(impeller_sock_t client_fd, uint64_t client_id, int is_disconnect, uint8_t *payload, uint32_t payload_len) {
     PendingReq *node = (PendingReq *)malloc(sizeof(PendingReq));
     if (!node) {
         free(payload);
@@ -2084,55 +2396,83 @@ static void enqueue_item(int client_fd, uint64_t client_id, int is_disconnect, u
     node->payload_len = payload_len;
     node->next = NULL;
 
-    pthread_mutex_lock(&g_queue_mu);
+    impeller_mutex_lock(&g_queue_mu);
     if (g_queue_tail) {
         g_queue_tail->next = node;
     } else {
         g_queue_head = node;
     }
     g_queue_tail = node;
-    atomic_store(&g_has_pending, 1);
-    pthread_mutex_unlock(&g_queue_mu);
+    impeller_atomic_store(&g_has_pending, 1);
+    impeller_mutex_unlock(&g_queue_mu);
 }
 
-static void *server_thread_fn(void *arg) {
+static IMPELLER_THREAD_RET server_thread_fn(void *arg) {
     (void)arg;
+#ifdef _WIN32
+    WSAPOLLFD pfds[MAX_CLIENTS + 1];
+#else
     struct pollfd pfds[MAX_CLIENTS + 1];
+#endif
     uint64_t client_ids[MAX_CLIENTS + 1];
     int nfds = 1;
     pfds[0].fd = g_listen_fd;
+#ifdef _WIN32
+    pfds[0].events = POLLRDNORM;
+#else
     pfds[0].events = POLLIN;
+#endif
     pfds[0].revents = 0;
     client_ids[0] = 0;
 
-    while (!atomic_load(&g_server_stop)) {
+    while (!impeller_atomic_load(&g_server_stop)) {
+#ifdef _WIN32
+        int rc = WSAPoll(pfds, (ULONG)nfds, 50);
+        if (rc == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            break;
+        }
+#else
         int rc = poll(pfds, (nfds_t)nfds, 50);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
+#endif
         if (rc == 0) {
             continue;
         }
 
+#ifdef _WIN32
+        if (pfds[0].revents & (POLLIN | POLLRDNORM)) {
+#else
         if (pfds[0].revents & POLLIN) {
-            int cfd = accept(g_listen_fd, NULL, NULL);
-            if (cfd >= 0) {
+#endif
+            impeller_sock_t cfd = accept(g_listen_fd, NULL, NULL);
+            if (impeller_sock_valid(cfd)) {
                 if (nfds < MAX_CLIENTS + 1) {
                     pfds[nfds].fd = cfd;
+#ifdef _WIN32
+                    pfds[nfds].events = POLLRDNORM;
+#else
                     pfds[nfds].events = POLLIN;
+#endif
                     pfds[nfds].revents = 0;
                     client_ids[nfds] = g_next_client_id++;
                     nfds++;
-                    atomic_store(&g_client_count, nfds - 1);
+                    impeller_atomic_store(&g_client_count, nfds - 1);
                 } else {
-                    close(cfd);
+                    impeller_close_sock(cfd);
                 }
             }
         }
 
         for (int i = 1; i < nfds; ) {
+#ifdef _WIN32
+            if (pfds[i].revents & (POLLIN | POLLRDNORM | POLLERR | POLLHUP)) {
+#else
             if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) {
+#endif
                 uint8_t *payload = NULL;
                 uint32_t payload_len = 0;
                 if (read_frame(pfds[i].fd, &payload, &payload_len) == 0) {
@@ -2140,12 +2480,12 @@ static void *server_thread_fn(void *arg) {
                     i++;
                 } else {
                     uint64_t dead_id = client_ids[i];
-                    close(pfds[i].fd);
+                    impeller_close_sock(pfds[i].fd);
                     pfds[i] = pfds[nfds - 1];
                     client_ids[i] = client_ids[nfds - 1];
                     nfds--;
-                    atomic_store(&g_client_count, nfds - 1);
-                    enqueue_item(-1, dead_id, 1, NULL, 0);
+                    impeller_atomic_store(&g_client_count, nfds - 1);
+                    enqueue_item(IMPELLER_INVALID_SOCK, dead_id, 1, NULL, 0);
                 }
             } else {
                 i++;
@@ -2154,90 +2494,63 @@ static void *server_thread_fn(void *arg) {
     }
 
     for (int i = 1; i < nfds; i++) {
-        close(pfds[i].fd);
+        impeller_close_sock(pfds[i].fd);
     }
-    atomic_store(&g_client_count, 0);
-    return NULL;
+    impeller_atomic_store(&g_client_count, 0);
+    IMPELLER_THREAD_RETURN;
 }
 
 /* ---------- Headless Stdin EOF Watcher Thread ---------- */
 
-static void *stdin_watcher_fn(void *arg) {
+static IMPELLER_THREAD_RET stdin_watcher_fn(void *arg) {
     (void)arg;
     char buf[64];
+#ifdef _WIN32
+    HANDLE h_stdin = GetStdHandle(STD_INPUT_HANDLE);
+    if (h_stdin == INVALID_HANDLE_VALUE || h_stdin == NULL) {
+        IMPELLER_THREAD_RETURN;
+    }
     for (;;) {
-        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            atomic_store(&g_headless_stop, 1);
-            if (g_headless_fd >= 0) {
-                shutdown(g_headless_fd, SHUT_RDWR);
+        DWORD n = 0;
+        BOOL ok = ReadFile(h_stdin, buf, (DWORD)sizeof(buf), &n, NULL);
+        if (!ok || n == 0) {
+            impeller_atomic_store(&g_headless_stop, 1);
+            if (impeller_sock_valid(g_headless_fd)) {
+                impeller_shutdown_sock(g_headless_fd);
             }
             break;
         }
     }
-    return NULL;
-}
-
-/* ---------- Python Module Functions ---------- */
-
-static PyObject *py_run_headless(PyObject *self, PyObject *args) {
-    (void)self;
-    const char *socket_path = NULL;
-    int watch_stdin = 1;
-    if (!PyArg_ParseTuple(args, "s|p", &socket_path, &watch_stdin)) {
-        return NULL;
-    }
-
-    signal(SIGPIPE, SIG_IGN);
-    handle_table_init();
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        PyErr_SetFromErrno(PyExc_OSError);
-        return NULL;
-    }
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(socket_path) >= sizeof(addr.sun_path)) {
-        close(fd);
-        PyErr_SetString(PyExc_ValueError, "unix socket path too long");
-        return NULL;
-    }
-    strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
-
-    int connected = 0;
-    Py_BEGIN_ALLOW_THREADS
-    for (int attempt = 0; attempt < 50; attempt++) {
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-            connected = 1;
+#else
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            impeller_atomic_store(&g_headless_stop, 1);
+            if (impeller_sock_valid(g_headless_fd)) {
+                impeller_shutdown_sock(g_headless_fd);
+            }
             break;
         }
-        usleep(20000);
     }
-    Py_END_ALLOW_THREADS
+#endif
+    IMPELLER_THREAD_RETURN;
+}
 
-    if (!connected) {
-        close(fd);
-        PyErr_SetFromErrno(PyExc_ConnectionRefusedError);
-        return NULL;
-    }
-
-    atomic_store(&g_headless_stop, 0);
+static PyObject *run_headless_loop(impeller_sock_t fd, int watch_stdin) {
+    impeller_atomic_store(&g_headless_stop, 0);
     g_headless_fd = fd;
 
-    pthread_t watcher;
+    impeller_thread_t watcher;
     int watcher_started = 0;
     if (watch_stdin) {
-        if (pthread_create(&watcher, NULL, stdin_watcher_fn, NULL) == 0) {
+        if (impeller_thread_create(&watcher, stdin_watcher_fn, NULL) == 0) {
             watcher_started = 1;
-            pthread_detach(watcher);
+            impeller_thread_detach(watcher);
         }
     }
 
-    while (!atomic_load(&g_headless_stop)) {
+    while (!impeller_atomic_load(&g_headless_stop)) {
         uint8_t *payload = NULL;
         uint32_t payload_len = 0;
         int read_rc = -1;
@@ -2266,24 +2579,140 @@ static PyObject *py_run_headless(PyObject *self, PyObject *args) {
         }
     }
 
-    g_headless_fd = -1;
-    close(fd);
+    g_headless_fd = IMPELLER_INVALID_SOCK;
+    impeller_close_sock(fd);
     (void)watcher_started;
     Py_RETURN_NONE;
 }
 
+/* ---------- Python Module Functions ---------- */
+
+static PyObject *py_run_headless(PyObject *self, PyObject *args) {
+    (void)self;
+#ifdef _WIN32
+    (void)args;
+    PyErr_SetString(PyExc_NotImplementedError, "Unix domain sockets are not supported on Windows; use run_headless_tcp");
+    return NULL;
+#else
+    const char *socket_path = NULL;
+    int watch_stdin = 1;
+    if (!PyArg_ParseTuple(args, "s|p", &socket_path, &watch_stdin)) {
+        return NULL;
+    }
+
+    impeller_ignore_sigpipe();
+    handle_table_init();
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        PyErr_SetFromErrno(PyExc_OSError);
+        return NULL;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(socket_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        PyErr_SetString(PyExc_ValueError, "unix socket path too long");
+        return NULL;
+    }
+    strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+
+    int connected = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (int attempt = 0; attempt < 50; attempt++) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            connected = 1;
+            break;
+        }
+        impeller_sleep_ms(20);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!connected) {
+        close(fd);
+        PyErr_SetFromErrno(PyExc_ConnectionRefusedError);
+        return NULL;
+    }
+
+    return run_headless_loop(fd, watch_stdin);
+#endif
+}
+
+static PyObject *py_run_headless_tcp(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *host = NULL;
+    int port = 0;
+    int watch_stdin = 1;
+    if (!PyArg_ParseTuple(args, "si|p", &host, &port, &watch_stdin)) {
+        return NULL;
+    }
+    if (port <= 0 || port > 65535) {
+        PyErr_SetString(PyExc_ValueError, "TCP port must be in 1..65535");
+        return NULL;
+    }
+    if (impeller_ensure_winsock() != 0) {
+        PyErr_SetString(PyExc_OSError, "WSAStartup failed");
+        return NULL;
+    }
+
+    impeller_ignore_sigpipe();
+    handle_table_init();
+
+    impeller_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!impeller_sock_valid(fd)) {
+        set_socket_os_error("socket");
+        return NULL;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        impeller_close_sock(fd);
+        PyErr_SetString(PyExc_ValueError, "invalid IPv4 host address");
+        return NULL;
+    }
+
+    int connected = 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (int attempt = 0; attempt < 50; attempt++) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            connected = 1;
+            break;
+        }
+        impeller_sleep_ms(20);
+    }
+    Py_END_ALLOW_THREADS
+
+    if (!connected) {
+        impeller_close_sock(fd);
+        set_connect_error(host, port);
+        return NULL;
+    }
+
+    return run_headless_loop(fd, watch_stdin);
+}
+
 static PyObject *py_start_server_unix(PyObject *self, PyObject *args) {
     (void)self;
+#ifdef _WIN32
+    (void)args;
+    PyErr_SetString(PyExc_NotImplementedError, "Unix domain sockets are not supported on Windows; use start_server_tcp");
+    return NULL;
+#else
     const char *socket_path = NULL;
     if (!PyArg_ParseTuple(args, "s", &socket_path)) {
         return NULL;
     }
-    if (atomic_load(&g_server_running)) {
+    if (impeller_atomic_load(&g_server_running)) {
         PyErr_SetString(PyExc_RuntimeError, "Impeller server is already running");
         return NULL;
     }
 
-    signal(SIGPIPE, SIG_IGN);
+    impeller_ignore_sigpipe();
     handle_table_init();
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -2320,19 +2749,20 @@ static PyObject *py_start_server_unix(PyObject *self, PyObject *args) {
     strncpy(g_server_mode, "unix", sizeof(g_server_mode) - 1);
     strncpy(g_server_addr, socket_path, sizeof(g_server_addr) - 1);
     strncpy(g_unix_path, socket_path, sizeof(g_unix_path) - 1);
-    atomic_store(&g_server_stop, 0);
-    atomic_store(&g_server_running, 1);
+    impeller_atomic_store(&g_server_stop, 0);
+    impeller_atomic_store(&g_server_running, 1);
 
-    if (pthread_create(&g_server_thread, NULL, server_thread_fn, NULL) != 0) {
+    if (impeller_thread_create(&g_server_thread, server_thread_fn, NULL) != 0) {
         close(fd);
         unlink(socket_path);
-        g_listen_fd = -1;
-        atomic_store(&g_server_running, 0);
+        g_listen_fd = IMPELLER_INVALID_SOCK;
+        impeller_atomic_store(&g_server_running, 0);
         PyErr_SetString(PyExc_RuntimeError, "failed to spawn server thread");
         return NULL;
     }
 
     Py_RETURN_NONE;
+#endif
 }
 
 static PyObject *py_start_server_tcp(PyObject *self, PyObject *args) {
@@ -2342,40 +2772,48 @@ static PyObject *py_start_server_tcp(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "|si", &host, &port)) {
         return NULL;
     }
-    if (atomic_load(&g_server_running)) {
+    if (impeller_atomic_load(&g_server_running)) {
         PyErr_SetString(PyExc_RuntimeError, "Impeller server is already running");
         return NULL;
     }
+    if (impeller_ensure_winsock() != 0) {
+        PyErr_SetString(PyExc_OSError, "WSAStartup failed");
+        return NULL;
+    }
 
-    signal(SIGPIPE, SIG_IGN);
+    impeller_ignore_sigpipe();
     handle_table_init();
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        PyErr_SetFromErrno(PyExc_OSError);
+    impeller_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!impeller_sock_valid(fd)) {
+        set_socket_os_error("socket");
         return NULL;
     }
     int opt = 1;
+#ifdef _WIN32
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+#else
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        close(fd);
+        impeller_close_sock(fd);
         PyErr_SetString(PyExc_ValueError, "invalid IPv4 host address");
         return NULL;
     }
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        PyErr_SetFromErrno(PyExc_OSError);
+        impeller_close_sock(fd);
+        set_socket_os_error("bind");
         return NULL;
     }
     if (listen(fd, 16) != 0) {
-        close(fd);
-        PyErr_SetFromErrno(PyExc_OSError);
+        impeller_close_sock(fd);
+        set_socket_os_error("listen");
         return NULL;
     }
 
@@ -2390,13 +2828,13 @@ static PyObject *py_start_server_tcp(PyObject *self, PyObject *args) {
     strncpy(g_server_mode, "tcp", sizeof(g_server_mode) - 1);
     snprintf(g_server_addr, sizeof(g_server_addr), "%s:%d", host, actual_port);
     g_unix_path[0] = '\0';
-    atomic_store(&g_server_stop, 0);
-    atomic_store(&g_server_running, 1);
+    impeller_atomic_store(&g_server_stop, 0);
+    impeller_atomic_store(&g_server_running, 1);
 
-    if (pthread_create(&g_server_thread, NULL, server_thread_fn, NULL) != 0) {
-        close(fd);
-        g_listen_fd = -1;
-        atomic_store(&g_server_running, 0);
+    if (impeller_thread_create(&g_server_thread, server_thread_fn, NULL) != 0) {
+        impeller_close_sock(fd);
+        g_listen_fd = IMPELLER_INVALID_SOCK;
+        impeller_atomic_store(&g_server_running, 0);
         PyErr_SetString(PyExc_RuntimeError, "failed to spawn server thread");
         return NULL;
     }
@@ -2407,27 +2845,34 @@ static PyObject *py_start_server_tcp(PyObject *self, PyObject *args) {
 static PyObject *py_stop_server(PyObject *self, PyObject *args) {
     (void)self;
     (void)args;
-    if (!atomic_load(&g_server_running)) {
+    if (!impeller_atomic_load(&g_server_running)) {
         Py_RETURN_NONE;
     }
-    atomic_store(&g_server_stop, 1);
+    impeller_atomic_store(&g_server_stop, 1);
     Py_BEGIN_ALLOW_THREADS
-    pthread_join(g_server_thread, NULL);
+    impeller_thread_join(g_server_thread);
     Py_END_ALLOW_THREADS
+#ifdef _WIN32
+    g_server_thread = NULL;
+#endif
 
-    if (g_listen_fd >= 0) {
-        close(g_listen_fd);
-        g_listen_fd = -1;
+    if (impeller_sock_valid(g_listen_fd)) {
+        impeller_close_sock(g_listen_fd);
+        g_listen_fd = IMPELLER_INVALID_SOCK;
     }
+#ifndef _WIN32
     if (g_unix_path[0] != '\0') {
         unlink(g_unix_path);
         g_unix_path[0] = '\0';
     }
+#else
+    g_unix_path[0] = '\0';
+#endif
     strncpy(g_server_mode, "stopped", sizeof(g_server_mode) - 1);
     g_server_addr[0] = '\0';
-    atomic_store(&g_server_running, 0);
+    impeller_atomic_store(&g_server_running, 0);
 
-    pthread_mutex_lock(&g_queue_mu);
+    impeller_mutex_lock(&g_queue_mu);
     PendingReq *cur = g_queue_head;
     while (cur != NULL) {
         PendingReq *next = cur->next;
@@ -2437,8 +2882,8 @@ static PyObject *py_stop_server(PyObject *self, PyObject *args) {
     }
     g_queue_head = NULL;
     g_queue_tail = NULL;
-    atomic_store(&g_has_pending, 0);
-    pthread_mutex_unlock(&g_queue_mu);
+    impeller_atomic_store(&g_has_pending, 0);
+    impeller_mutex_unlock(&g_queue_mu);
 
     Py_RETURN_NONE;
 }
@@ -2449,24 +2894,24 @@ static PyObject *py_poll(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "|i", &max_requests)) {
         return NULL;
     }
-    if (!atomic_load(&g_has_pending)) {
+    if (!impeller_atomic_load(&g_has_pending)) {
         return PyLong_FromLong(0);
     }
 
     int processed = 0;
     while (processed < max_requests) {
-        pthread_mutex_lock(&g_queue_mu);
+        impeller_mutex_lock(&g_queue_mu);
         PendingReq *req = g_queue_head;
         if (req != NULL) {
             g_queue_head = req->next;
             if (g_queue_head == NULL) {
                 g_queue_tail = NULL;
-                atomic_store(&g_has_pending, 0);
+                impeller_atomic_store(&g_has_pending, 0);
             }
         } else {
-            atomic_store(&g_has_pending, 0);
+            impeller_atomic_store(&g_has_pending, 0);
         }
-        pthread_mutex_unlock(&g_queue_mu);
+        impeller_mutex_unlock(&g_queue_mu);
 
         if (req == NULL) {
             break;
@@ -2518,10 +2963,17 @@ static PyObject *py_enable_sandbox(PyObject *self, PyObject *args) {
 
     if (workspace_dir != NULL && workspace_dir[0] != '\0') {
         char resolved[PATH_MAX];
+#ifdef _WIN32
+        if (impeller_realpath_win(workspace_dir, resolved, sizeof(resolved)) != 0) {
+            PyErr_Format(PyExc_OSError, "cannot resolve workspace directory: %s", workspace_dir);
+            return NULL;
+        }
+#else
         if (realpath(workspace_dir, resolved) == NULL) {
             PyErr_SetFromErrnoWithFilename(PyExc_OSError, workspace_dir);
             return NULL;
         }
+#endif
         strncpy(g_sandbox.workspace_dir, resolved, sizeof(g_sandbox.workspace_dir) - 1);
         g_sandbox.workspace_dir[sizeof(g_sandbox.workspace_dir) - 1] = '\0';
     } else {
@@ -2581,10 +3033,10 @@ static PyObject *py_status(PyObject *self, PyObject *args) {
     PyObject *d = PyDict_New();
     if (!d) return NULL;
 
-    PyObject *running = PyBool_FromLong(atomic_load(&g_server_running));
+    PyObject *running = PyBool_FromLong(impeller_atomic_load(&g_server_running));
     PyObject *mode = PyUnicode_FromString(g_server_mode);
     PyObject *addr = PyUnicode_FromString(g_server_addr);
-    PyObject *clients = PyLong_FromLong(atomic_load(&g_client_count));
+    PyObject *clients = PyLong_FromLong(impeller_atomic_load(&g_client_count));
     PyObject *gen = PyLong_FromUnsignedLongLong(g_state.generation);
     PyObject *handles = PyLong_FromUnsignedLongLong((unsigned long long)g_state.active_count);
     PyObject *served = PyLong_FromUnsignedLongLong(g_state.requests_served);
@@ -2609,6 +3061,7 @@ static PyObject *py_status(PyObject *self, PyObject *args) {
 
 static PyMethodDef ImpellerMethods[] = {
     {"run_headless", py_run_headless, METH_VARARGS, "Connect to an Elixir Unix domain socket and serve C-API ETF calls."},
+    {"run_headless_tcp", py_run_headless_tcp, METH_VARARGS, "Connect to an Elixir TCP loopback socket and serve C-API ETF calls."},
     {"start_server_unix", py_start_server_unix, METH_VARARGS, "Start a live-mode Unix domain socket server."},
     {"start_server_tcp", py_start_server_tcp, METH_VARARGS, "Start a live-mode TCP server and return the bound port."},
     {"stop_server", py_stop_server, METH_NOARGS, "Stop the live-mode server."},
@@ -2632,6 +3085,8 @@ static struct PyModuleDef impeller_module = {
 };
 
 PyMODINIT_FUNC PyInit__impeller_bridge(void) {
+    impeller_mutexes_init();
+    impeller_ensure_winsock();
     ei_init();
     handle_table_init();
     return PyModule_Create(&impeller_module);

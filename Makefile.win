@@ -1,0 +1,71 @@
+!IF DEFINED(MIX_APP_PATH)
+PRIV_DIR = $(MIX_APP_PATH:/=\)\priv
+!ELSE
+PRIV_DIR = priv
+!ENDIF
+
+TARGET = $(PRIV_DIR)\_impeller_bridge.pyd
+SRC = c_src\impeller_bridge.c
+
+!IF DEFINED(ERL_EI_INCLUDE_DIR)
+EI_INC = $(ERL_EI_INCLUDE_DIR:/=\)
+!ELSE
+EI_INC =
+!ENDIF
+
+!IF DEFINED(ERL_EI_LIBDIR)
+EI_LIB_DIR = $(ERL_EI_LIBDIR:/=\)
+!ELSE
+EI_LIB_DIR =
+!ENDIF
+
+!IF !DEFINED(IMPELLER_EI_LIB)
+!IF EXIST("$(EI_LIB_DIR)\ei_md.lib")
+IMPELLER_EI_LIB = $(EI_LIB_DIR)\ei_md.lib
+!ELSEIF EXIST("$(EI_LIB_DIR)\libei.a")
+IMPELLER_EI_LIB = $(EI_LIB_DIR)\libei.a
+!ELSE
+IMPELLER_EI_LIB = $(EI_LIB_DIR)\ei_md.lib
+!ENDIF
+!ENDIF
+
+!IF DEFINED(IMPELLER_PYTHON_INCLUDE)
+PY_INC = $(IMPELLER_PYTHON_INCLUDE:/=\)
+!ELSE
+PY_INC =
+!ENDIF
+
+!IF DEFINED(IMPELLER_PYTHON_LIB)
+PY_LIB = $(IMPELLER_PYTHON_LIB:/=\)
+!ELSE
+PY_LIB =
+!ENDIF
+
+CFLAGS = /nologo /O2 /MD /W3 /std:c11 /LD \
+	/DPy_LIMITED_API=0x030B0000 \
+	/D_CRT_SECURE_NO_WARNINGS \
+	/DWIN32_LEAN_AND_MEAN \
+	/I"$(PY_INC)" \
+	/I"$(EI_INC)"
+
+all: "$(TARGET)"
+
+"$(PRIV_DIR)":
+	if not exist "$(PRIV_DIR)" mkdir "$(PRIV_DIR)"
+
+"$(TARGET)": $(SRC) "$(PRIV_DIR)"
+	@if "$(PY_INC)"=="" (echo Error: Could not find Python.h ^(Python 3.11+ headers required^). Set IMPELLER_PYTHON_INCLUDE. >&2 & exit /b 1)
+	@if "$(PY_LIB)"=="" (echo Error: Could not find python3.lib ^(Python 3.11+ import lib required^). Set IMPELLER_PYTHON_LIB. >&2 & exit /b 1)
+	cl $(CFLAGS) $(SRC) /Fo"$(PRIV_DIR)\_impeller_bridge.obj" /link /OUT:"$(TARGET).tmp" /IMPLIB:"$(PRIV_DIR)\_impeller_bridge.lib" "$(PY_LIB)" "$(IMPELLER_EI_LIB)" ws2_32.lib
+	move /Y "$(TARGET).tmp" "$(TARGET)"
+	@if exist "$(PRIV_DIR)\_impeller_bridge.obj" del /Q "$(PRIV_DIR)\_impeller_bridge.obj"
+	@if exist "$(PRIV_DIR)\_impeller_bridge.exp" del /Q "$(PRIV_DIR)\_impeller_bridge.exp"
+	@if exist "$(PRIV_DIR)\_impeller_bridge.lib" del /Q "$(PRIV_DIR)\_impeller_bridge.lib"
+
+clean:
+	@if exist "$(TARGET)" del /Q "$(TARGET)"
+	@if exist "$(TARGET).tmp" del /Q "$(TARGET).tmp"
+	@if exist "$(PRIV_DIR)\_impeller_bridge.obj" del /Q "$(PRIV_DIR)\_impeller_bridge.obj"
+	@if exist "$(PRIV_DIR)\_impeller_bridge.exp" del /Q "$(PRIV_DIR)\_impeller_bridge.exp"
+	@if exist "$(PRIV_DIR)\_impeller_bridge.lib" del /Q "$(PRIV_DIR)\_impeller_bridge.lib"
+	@if exist "priv\_impeller_bridge.pyd" del /Q "priv\_impeller_bridge.pyd"

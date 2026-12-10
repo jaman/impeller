@@ -17,7 +17,7 @@ Add `:impeller` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:impeller, "~> 0.1"}
+    {:impeller, "~> 0.2"}
   ]
 end
 ```
@@ -25,9 +25,16 @@ end
 ### System Requirements
 
 - Elixir `~> 1.18` / Erlang/OTP with `erl_interface`
-- C11 compiler (`clang` or `gcc`) and `make`
-- Python 3.11+ development headers (`Python.h`, auto-detected or overridden with `IMPELLER_PYTHON_INCLUDE`)
-- Blender 4.2+ or 5.x (auto-detected on `PATH`, `/Applications/Blender.app`, or via `IMPELLER_BLENDER_BIN`)
+- C11 compiler (`clang` or `gcc`) and `make` on macOS/Linux, or MSVC (`cl` + `nmake` from Visual Studio Build Tools) on Windows
+- Python 3.11+ development headers (`Python.h`, auto-detected or overridden with `IMPELLER_PYTHON_INCLUDE`, plus `python3.lib` / `IMPELLER_PYTHON_LIB` on Windows)
+- Blender 4.2+ or 5.x (auto-detected on `PATH`, `/Applications/Blender.app`, `C:/Program Files/Blender Foundation/Blender */blender.exe`, or via `IMPELLER_BLENDER_BIN`)
+
+#### Windows Notes
+
+- Run `mix compile` from a **Developer Command Prompt for VS** (so `cl` and `nmake` are on `PATH`); `elixir_make` builds `priv/_impeller_bridge.pyd` via `Makefile.win` linked against `python3.lib`, Erlang `ei_md.lib`, and `ws2_32.lib`.
+- Override Python paths if auto-detection does not match your install: set `IMPELLER_PYTHON_INCLUDE` (directory containing `Python.h`) and `IMPELLER_PYTHON_LIB` (path to `python3.lib`).
+- Headless sessions automatically use an ephemeral `127.0.0.1` loopback TCP port instead of Unix domain sockets.
+- Live GUI sessions default to TCP loopback `127.0.0.1:41337` (or pass `Impeller.connect_live(host: "127.0.0.1", port: 41337)`).
 
 ## Quick Start
 
